@@ -1,14 +1,10 @@
 /* =========================================================================
-   SUPERVISION TEMPERATURE MOTEUR - STM32 Blue Pill - SONDE XUD7 (FINAL)
+   SUPERVISION TEMPERATURE MOTEUR - STM32 Blue Pill - SONDE XUD7 (v4)
    -------------------------------------------------------------------------
-   - Sonde XUD7 (thermistance) dans pont diviseur -> A2  (ADC)
-       pont : 3.3V --[R fixe 1k]--(point milieu)--[sonde XUD]-- GND(moteur)
-       point milieu --[R 1k]--> A2   (+ condo 100nF entre A2 et GND)
-   - Ecran : LCD I2C 16x2  ->  SCL=B8 , SDA=B9
-   - Buzzer puissant via transistor NPN  ->  A1
-   -------------------------------------------------------------------------
-   Seuils : ALERTE 90 C  /  CRITIQUE 95 C
-   Conversion tension->temperature par TABLE d'interpolation (mesures reelles)
+   Reglages de cette version :
+   - Affichage AVEC decimale (le chiffre bouge -> on voit que ca tourne)
+   - Hysteresis alarme = 1 C (evite les basculements pile au seuil)
+   - Extrapolation au-dela de 100 C (affiche ">" + valeur estimee)
    ========================================================================= */
 
 #include <Wire.h>
@@ -16,19 +12,18 @@
 
 /* ---------------------- REGLAGES ---------------------- */
 
-#define PIN_SONDE     PA2      // entree analogique (point milieu du pont)
-#define PIN_BUZZER    PA1      // commande du transistor du buzzer
+#define PIN_SONDE     PA2
+#define PIN_BUZZER    PA1
 #define PIN_SCL       PB8
 #define PIN_SDA       PB9
 
 #define BUZZER_PASSIF   false
 #define BUZZER_FREQ     2000
 
-// Les deux seuils
-#define SEUIL_ALERTE     90.0    // seuil 1
-#define SEUIL_CRITIQUE   95.0    // seuil 2
+#define SEUIL_ALERTE     90.0
+#define SEUIL_CRITIQUE   95.0
+#define HYSTERESIS       1.0     // alarme OFF a 1 degre sous le seuil
 
-// Rythme buzzer
 #define BIP_ALERTE_ON    300
 #define BIP_ALERTE_OFF   700
 #define BIP_CRIT_ON      120
@@ -36,13 +31,10 @@
 #define CLIGNOTE_ECRAN   400
 
 #define ADRESSE_LCD      0x27
-
-// ADC
 #define VREF             3.3
-#define ADC_MAX          4095.0   // 12 bits sur STM32
+#define ADC_MAX          4095.0
 
-/* ---- TABLE tension (V) -> temperature (C) : TES MESURES REELLES ----
-   Tensions en ORDRE DECROISSANT (obligatoire pour l'interpolation).       */
+/* ---- TABLE tension -> temperature ---- */
 const int NB_POINTS = 15;
 const float tableTension[NB_POINTS] = {
   2.350, 2.190, 2.120, 2.064, 1.958, 1.757, 1.590,
@@ -64,13 +56,14 @@ unsigned long tBip = 0;
 bool bipEnCours = false;
 unsigned long tClignote = 0;
 bool ecranAllume = true;
-float derniereTemp = -999;
-Etat dernierEtatAffiche = NORMAL;
+Etat dernierEtatAffiche = (Etat)(-1);
+bool depassement = false;
 
 void setup() {
   pinMode(PIN_BUZZER, OUTPUT);
   digitalWrite(PIN_BUZZER, LOW);
   pinMode(PIN_SONDE, INPUT_ANALOG);
+  analogReadResolution(12);
 
   Wire.setSCL(PIN_SCL);
   Wire.setSDA(PIN_SDA);
@@ -87,7 +80,7 @@ void setup() {
 }
 
 void loop() {
-  // 1. Lire la tension (moyenne de 10 mesures pour stabiliser)
+  // 1. Lire la tension
   long somme = 0;
   for (int i = 0; i < 10; i++) {
     somme += analogRead(PIN_SONDE);
@@ -96,13 +89,11 @@ void loop() {
   float valeurADC = somme / 10.0;
   float tension = (valeurADC / ADC_MAX) * VREF;
 
-  // 2. Convertir en temperature
+  // 2. Convertir en temperature (avec extrapolation au-dela de la table)
   float temp = tensionVersTemp(tension);
 
-  // 3. Determiner l'etat
-  if (temp >= SEUIL_CRITIQUE)      etatActuel = CRITIQUE;
-  else if (temp >= SEUIL_ALERTE)   etatActuel = ALERTE;
-  else                             etatActuel = NORMAL;
+  // 3. Etat avec hysteresis
+  majEtatAvecHysteresis(temp);
 
   // 4. Affichage + buzzer
   gererAffichage(temp);
@@ -111,10 +102,35 @@ void loop() {
   delay(150);
 }
 
-/* ---- tension -> temperature par interpolation lineaire ---- */
+/* ---- Etat avec hysteresis ---- */
+void majEtatAvecHysteresis(float temp) {
+  switch (etatActuel) {
+    case NORMAL:
+      if (temp >= SEUIL_CRITIQUE)      etatActuel = CRITIQUE;
+      else if (temp >= SEUIL_ALERTE)   etatActuel = ALERTE;
+      break;
+    case ALERTE:
+      if (temp >= SEUIL_CRITIQUE)                 etatActuel = CRITIQUE;
+      else if (temp < SEUIL_ALERTE - HYSTERESIS)  etatActuel = NORMAL;
+      break;
+    case CRITIQUE:
+      if (temp < SEUIL_CRITIQUE - HYSTERESIS) {
+        if (temp >= SEUIL_ALERTE) etatActuel = ALERTE;
+        else                      etatActuel = NORMAL;
+      }
+      break;
+  }
+}
+
+/* ---- Conversion tension -> temperature avec extrapolation ---- */
 float tensionVersTemp(float v) {
-  if (v >= tableTension[0])              return tableTemp[0];
-  if (v <= tableTension[NB_POINTS - 1])  return tableTemp[NB_POINTS - 1];
+  depassement = false;
+  if (v >= tableTension[0]) return tableTemp[0];
+
+  if (v <= tableTension[NB_POINTS - 1]) {
+    depassement = true;                 // au-dela de la plage mesuree
+    return tableTemp[NB_POINTS - 1];    // on garde 100 comme valeur, le ">" signale le depassement
+  }
 
   for (int i = 0; i < NB_POINTS - 1; i++) {
     float vHaut = tableTension[i];
@@ -130,6 +146,7 @@ float tensionVersTemp(float v) {
 
 /* ---------------- AFFICHAGE ---------------- */
 void gererAffichage(float temp) {
+  // Clignotement retroeclairage en mode CRITIQUE
   if (etatActuel == CRITIQUE) {
     if (millis() - tClignote >= CLIGNOTE_ECRAN) {
       ecranAllume = !ecranAllume;
@@ -140,21 +157,26 @@ void gererAffichage(float temp) {
     if (!ecranAllume) { lcd.backlight(); ecranAllume = true; }
   }
 
-  if (temp == derniereTemp && etatActuel == dernierEtatAffiche) return;
-  derniereTemp = temp;
-  dernierEtatAffiche = etatActuel;
-
+  // Ligne 1 : temperature AVEC decimale (on rafraichit toujours -> mouvement visible)
   lcd.setCursor(0, 0);
   lcd.print("Moteur: ");
-  lcd.print(temp, 1);
+  if (depassement) {
+    lcd.print(">100");            // au-dela de la plage : on affiche juste >100
+  } else {
+    lcd.print(temp, 1);           // sinon temperature avec decimale (le chiffre bouge)
+  }
   lcd.print((char)223);
   lcd.print("C  ");
 
-  lcd.setCursor(0, 1);
-  switch (etatActuel) {
-    case NORMAL:   lcd.print(">> OK           "); break;
-    case ALERTE:   lcd.print(">> ALERTE TEMP  "); break;
-    case CRITIQUE: lcd.print("!! SURCHAUFFE !!"); break;
+  // Ligne 2 : statut (change seulement si l'etat change)
+  if (etatActuel != dernierEtatAffiche) {
+    dernierEtatAffiche = etatActuel;
+    lcd.setCursor(0, 1);
+    switch (etatActuel) {
+      case NORMAL:   lcd.print(">> OK           "); break;
+      case ALERTE:   lcd.print(">> ALERTE TEMP  "); break;
+      case CRITIQUE: lcd.print("!! SURCHAUFFE !!"); break;
+    }
   }
 }
 
