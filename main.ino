@@ -20,8 +20,8 @@
 #define BUZZER_PASSIF   false
 #define BUZZER_FREQ     2000
 
-#define SEUIL_ALERTE     90.0
-#define SEUIL_CRITIQUE   95.0
+#define SEUIL_ALERTE     86.0
+#define SEUIL_CRITIQUE   92.0
 #define HYSTERESIS       1.0     // alarme OFF a 1 degre sous le seuil
 
 #define BIP_ALERTE_ON    300
