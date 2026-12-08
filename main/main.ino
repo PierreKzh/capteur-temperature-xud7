@@ -1,10 +1,13 @@
 /* =========================================================================
-   SUPERVISION TEMPERATURE MOTEUR - STM32 Blue Pill - SONDE XUD7 (v4)
+   SUPERVISION TEMPERATURE MOTEUR - STM32 Blue Pill - SONDE XUD7 (v5)
    -------------------------------------------------------------------------
    Reglages de cette version :
-   - Affichage AVEC decimale (le chiffre bouge -> on voit que ca tourne)
-   - Hysteresis alarme = 1 C (evite les basculements pile au seuil)
-   - Extrapolation au-dela de 100 C (affiche ">" + valeur estimee)
+   - Affichage SANS decimale, valeur tronquee (96.0 a 96.9 -> "96")
+   - Alerte   : ON des 96.0 C, OFF sous 95.0 C
+                3 bips (espaces de 0.5 s) toutes les 5 s, ecran fixe
+   - Critique : ON des 100.0 C, OFF sous 99.0 C
+                bip long 1 s toutes les 1 s + ecran qui clignote toutes les 5 s
+   - Au-dela de la table (tension <= dernier point) : affiche ">100"
    ========================================================================= */
 
 #include <Wire.h>
@@ -20,15 +23,26 @@
 #define BUZZER_PASSIF   false
 #define BUZZER_FREQ     2000
 
-#define SEUIL_ALERTE     86.0
-#define SEUIL_CRITIQUE   92.0
-#define HYSTERESIS       1.0     // alarme OFF a 1 degre sous le seuil
+#define SEUIL_ALERTE     96.0
+#define SEUIL_CRITIQUE   100.0
+#define HYSTERESIS       1.0     // alarme OFF quand on repasse SOUS (seuil - 1)
 
-#define BIP_ALERTE_ON    300
-#define BIP_ALERTE_OFF   700
-#define BIP_CRIT_ON      120
-#define BIP_CRIT_OFF     120
-#define CLIGNOTE_ECRAN   400
+// Alerte : NB_BIPS bips de BIP_ALERTE_ON ms, separes de BIP_ALERTE_PAUSE ms,
+// le motif recommence toutes les CYCLE_ALERTE ms
+#define NB_BIPS_ALERTE    3
+#define BIP_ALERTE_ON     200
+#define BIP_ALERTE_PAUSE  500
+#define CYCLE_ALERTE      5000
+
+// Critique : bip de BIP_CRIT_ON ms puis silence BIP_CRIT_OFF ms
+#define BIP_CRIT_ON       1000
+#define BIP_CRIT_OFF      1000
+
+// Critique : l'ecran s'eteint ECRAN_OFF_DUREE ms toutes les CYCLE_ECRAN ms
+#define CYCLE_ECRAN       5000
+#define ECRAN_OFF_DUREE   500
+
+#define PERIODE_MESURE    200    // ms entre deux mesures / rafraichissements LCD
 
 #define ADRESSE_LCD      0x27
 #define VREF             3.3
@@ -52,9 +66,10 @@ LiquidCrystal_I2C lcd(ADRESSE_LCD, 16, 2);
 enum Etat { NORMAL, ALERTE, CRITIQUE };
 Etat etatActuel = NORMAL;
 
-unsigned long tBip = 0;
+unsigned long tDebutEtat = 0;     // instant d'entree dans l'etat actuel
+unsigned long tMesure = 0;
+float temperature = 0;
 bool bipEnCours = false;
-unsigned long tClignote = 0;
 bool ecranAllume = true;
 Etat dernierEtatAffiche = (Etat)(-1);
 bool depassement = false;
@@ -80,30 +95,37 @@ void setup() {
 }
 
 void loop() {
-  // 1. Lire la tension
-  long somme = 0;
-  for (int i = 0; i < 10; i++) {
-    somme += analogRead(PIN_SONDE);
-    delay(2);
+  // Mesure + affichage toutes les PERIODE_MESURE ms (sans bloquer le buzzer)
+  if (millis() - tMesure >= PERIODE_MESURE) {
+    tMesure = millis();
+
+    // 1. Lire la tension (moyenne de 10 lectures)
+    long somme = 0;
+    for (int i = 0; i < 10; i++) {
+      somme += analogRead(PIN_SONDE);
+      delay(2);
+    }
+    float valeurADC = somme / 10.0;
+    float tension = (valeurADC / ADC_MAX) * VREF;
+
+    // 2. Convertir en temperature
+    temperature = tensionVersTemp(tension);
+
+    // 3. Etat avec hysteresis
+    majEtatAvecHysteresis(temperature);
+
+    // 4. Affichage
+    gererAffichage(temperature);
   }
-  float valeurADC = somme / 10.0;
-  float tension = (valeurADC / ADC_MAX) * VREF;
 
-  // 2. Convertir en temperature (avec extrapolation au-dela de la table)
-  float temp = tensionVersTemp(tension);
-
-  // 3. Etat avec hysteresis
-  majEtatAvecHysteresis(temp);
-
-  // 4. Affichage + buzzer
-  gererAffichage(temp);
+  // Buzzer et clignotement geres a chaque tour pour des durees precises
   gererBuzzer();
-
-  delay(150);
+  gererRetroeclairage();
 }
 
 /* ---- Etat avec hysteresis ---- */
 void majEtatAvecHysteresis(float temp) {
+  Etat avant = etatActuel;
   switch (etatActuel) {
     case NORMAL:
       if (temp >= SEUIL_CRITIQUE)      etatActuel = CRITIQUE;
@@ -115,10 +137,13 @@ void majEtatAvecHysteresis(float temp) {
       break;
     case CRITIQUE:
       if (temp < SEUIL_CRITIQUE - HYSTERESIS) {
-        if (temp >= SEUIL_ALERTE) etatActuel = ALERTE;
+        if (temp >= SEUIL_ALERTE - HYSTERESIS) etatActuel = ALERTE;
         else                      etatActuel = NORMAL;
       }
       break;
+  }
+  if (etatActuel != avant) {
+    tDebutEtat = millis();   // le motif sonore/visuel repart du debut
   }
 }
 
@@ -146,27 +171,17 @@ float tensionVersTemp(float v) {
 
 /* ---------------- AFFICHAGE ---------------- */
 void gererAffichage(float temp) {
-  // Clignotement retroeclairage en mode CRITIQUE
-  if (etatActuel == CRITIQUE) {
-    if (millis() - tClignote >= CLIGNOTE_ECRAN) {
-      ecranAllume = !ecranAllume;
-      if (ecranAllume) lcd.backlight(); else lcd.noBacklight();
-      tClignote = millis();
-    }
-  } else {
-    if (!ecranAllume) { lcd.backlight(); ecranAllume = true; }
-  }
-
-  // Ligne 1 : temperature AVEC decimale (on rafraichit toujours -> mouvement visible)
+  // Ligne 1 : temperature SANS decimale, tronquee (96.7 -> 96)
+  // -> l'alerte se declenche exactement quand "96" apparait
   lcd.setCursor(0, 0);
   lcd.print("Moteur: ");
   if (depassement) {
-    lcd.print(">100");            // au-dela de la plage : on affiche juste >100
+    lcd.print(">100");            // au-dela de la plage mesuree
   } else {
-    lcd.print(temp, 1);           // sinon temperature avec decimale (le chiffre bouge)
+    lcd.print((int)temp);         // troncature : on ne garde que l'unite
   }
   lcd.print((char)223);
-  lcd.print("C  ");
+  lcd.print("C    ");
 
   // Ligne 2 : statut (change seulement si l'etat change)
   if (etatActuel != dernierEtatAffiche) {
@@ -182,19 +197,48 @@ void gererAffichage(float temp) {
 
 /* ---------------- BUZZER ---------------- */
 void gererBuzzer() {
-  int bipOn, bipOff;
+  unsigned long t = millis() - tDebutEtat;
+  bool doitSonner = false;
+
   switch (etatActuel) {
-    case NORMAL:   arreterBuzzer(); return;
-    case ALERTE:   bipOn = BIP_ALERTE_ON; bipOff = BIP_ALERTE_OFF; break;
-    case CRITIQUE: bipOn = BIP_CRIT_ON;   bipOff = BIP_CRIT_OFF;   break;
+    case NORMAL:
+      doitSonner = false;
+      break;
+
+    case ALERTE: {
+      // 3 bips espaces de 0.5 s, puis silence jusqu'a la fin des 5 s
+      unsigned long phase = t % CYCLE_ALERTE;
+      for (int i = 0; i < NB_BIPS_ALERTE; i++) {
+        unsigned long debut = (unsigned long)i * (BIP_ALERTE_ON + BIP_ALERTE_PAUSE);
+        if (phase >= debut && phase < debut + BIP_ALERTE_ON) doitSonner = true;
+      }
+      break;
+    }
+
+    case CRITIQUE:
+      // bip long 1 s, silence 1 s
+      doitSonner = (t % (BIP_CRIT_ON + BIP_CRIT_OFF)) < BIP_CRIT_ON;
+      break;
   }
-  unsigned long maintenant = millis();
-  if (bipEnCours) {
-    if (maintenant - tBip >= (unsigned long)bipOn) { buzzerOff(); bipEnCours = false; tBip = maintenant; }
-  } else {
-    if (maintenant - tBip >= (unsigned long)bipOff) { buzzerOn(); bipEnCours = true; tBip = maintenant; }
+
+  if (doitSonner && !bipEnCours)      { buzzerOn();  bipEnCours = true;  }
+  else if (!doitSonner && bipEnCours) { buzzerOff(); bipEnCours = false; }
+}
+
+/* ------------- RETROECLAIRAGE (CRITIQUE uniquement) ------------- */
+void gererRetroeclairage() {
+  bool doitEtreAllume = true;
+  if (etatActuel == CRITIQUE) {
+    // eteint pendant ECRAN_OFF_DUREE a la fin de chaque cycle de 5 s
+    unsigned long phase = (millis() - tDebutEtat) % CYCLE_ECRAN;
+    doitEtreAllume = phase < (CYCLE_ECRAN - ECRAN_OFF_DUREE);
+  }
+  if (doitEtreAllume != ecranAllume) {
+    ecranAllume = doitEtreAllume;
+    if (ecranAllume) lcd.backlight(); else lcd.noBacklight();
   }
 }
+
 void arreterBuzzer() { if (bipEnCours) { buzzerOff(); bipEnCours = false; } }
 void buzzerOn()  {
 #if BUZZER_PASSIF
